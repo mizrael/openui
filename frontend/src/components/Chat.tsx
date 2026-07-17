@@ -134,12 +134,17 @@ export default function Chat({ isShared = false }: { isShared: boolean }) {
 				e.preventDefault()
 			}}
 			className={cn(
-				'overflow-y-none relative flex h-[calc(100vh-12em)] max-h-[calc(100vh-6em)] w-full flex-col gap-3 px-[3%] pb-4 align-middle md:px-[10%]',
+				'relative flex h-[calc(100vh-12em)] max-h-[calc(100vh-6em)] w-full flex-col gap-3 overflow-hidden px-[3%] pb-4 align-middle md:px-[10%]',
 				sidebarState === 'closed' ? '' : 'md:px-[3%]'
 			)}
 		>
 			{id === 'new' ? (
-				<div className={sidebarState === 'history' ? 'mt-[25%]' : 'mt-[20%]'}>
+				<div
+					className={cn(
+						'min-h-0 flex-1 overflow-y-auto',
+						sidebarState === 'history' ? 'mt-[25%]' : 'mt-[20%]'
+					)}
+				>
 					{image ? (
 						<img
 							src={image.url}
@@ -157,7 +162,7 @@ export default function Chat({ isShared = false }: { isShared: boolean }) {
 					) : undefined}
 				</div>
 			) : (
-				<div>
+				<div className='min-h-0 flex-1 overflow-y-auto'>
 					{/* DANGER, SETTING MARGIN HERE IS WONKUS */}
 					<div className='flex w-full items-center justify-between p-4'>
 						<div className='flex items-center gap-2'>
