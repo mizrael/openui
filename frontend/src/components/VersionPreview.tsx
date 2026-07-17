@@ -1,6 +1,11 @@
 import { TrashIcon } from '@radix-ui/react-icons'
 import { useVersion } from 'hooks'
-import { useAtomValue } from 'jotai'
+import { useAtomValue, useStore } from 'jotai'
+import {
+	createMigrationGuard,
+	migratePromptAttachmentHistoryForDeletion,
+	type MigrationGuard
+} from 'lib/screenshots'
 import { themes } from 'lib/themes'
 import { cn } from 'lib/utils'
 import { nanoid } from 'nanoid'
@@ -8,21 +13,28 @@ import { useEffect, useMemo, useRef, useState } from 'react'
 import {
 	darkModeAtom,
 	historySidebarStateAtom,
-	imageDB,
+	promptAttachmentDB,
 	uiStateAtom,
 	uiThemeAtom,
 	useSaveHistory,
 	type ItemWrapper
 } from 'state'
+import ScreenshotAttachments from './ScreenshotAttachments'
 import type { IFrameEvent } from './HtmlAnnotator'
+import LocalLegacyImage from './LocalLegacyImage'
+import SentAttachmentHistory from './SentAttachmentHistory'
 import { Button } from './ui/button'
 
 export default function VersionPreview({
 	item,
-	versionIdx
+	versionIdx,
+	isShared = false,
+	deletionGuard: externalDeletionGuard
 }: {
 	item: ItemWrapper
 	versionIdx: number
+	isShared?: boolean
+	deletionGuard?: MigrationGuard
 }) {
 	const iframeSrc = /127.0.0.1|localhost/.test(document.location.hostname)
 		? 'http://localhost:7878'
@@ -38,7 +50,9 @@ export default function VersionPreview({
 	const id = useMemo(() => nanoid(8), [])
 	const saveHistory = useSaveHistory()
 	const [currentVersionIdx] = useVersion(item)
-	const image = useAtomValue(imageDB.item(`image-${item.id}-${versionIdx}`))
+	const store = useStore()
+	const localDeletionGuard = useRef(createMigrationGuard())
+	const migrationGuard = externalDeletionGuard ?? localDeletionGuard.current
 
 	const darkMode = useAtomValue(darkModeAtom)
 	const [previewDarkMode, setPreviewDarkMode] = useState<string>(darkMode)
@@ -120,9 +134,30 @@ export default function VersionPreview({
 				<div className='flex h-[143px] w-[210px] flex-col gap-2'>
 					<div className='text-md m-2 max-h-[105px] overflow-hidden rounded-lg bg-muted p-2 text-sm text-zinc-700 dark:text-zinc-400'>
 						{item.prompt(versionIdx)}
-						{image ? (
-							<img src={image.url} alt='Screenshot' className='max-w-42 flex' />
-						) : undefined}
+						<SentAttachmentHistory
+							isShared={isShared}
+							designId={item.id ?? ''}
+							versionIdx={versionIdx}
+							fallback={
+								isShared ? undefined : (
+									<LocalLegacyImage imageKey={`image-${item.id}-${versionIdx}`}>
+										{image =>
+											image ? (
+												<img
+													src={image.url}
+													alt='Screenshot'
+													className='max-w-42 flex'
+												/>
+											) : undefined
+										}
+									</LocalLegacyImage>
+								)
+							}
+						>
+							{sentAttachments => (
+								<ScreenshotAttachments attachments={sentAttachments} readOnly />
+							)}
+						</SentAttachmentHistory>
 					</div>
 					<div className='align-left mt-auto px-4 text-xs font-thin text-zinc-400'>
 						Version {item.version(versionIdx)}
@@ -149,8 +184,42 @@ export default function VersionPreview({
 					variant='ghost'
 					className='absolute right-2 top-2 hidden rounded-full hover:bg-red-500/30 group-hover:block'
 					onClick={() => {
-						item.deleteChapter(versionIdx)
-						saveHistory()
+						if (isShared) {
+							item.deleteChapter(versionIdx)
+							saveHistory()
+						} else {
+							const designId = item.id ?? ''
+							const versionsBeforeDeletion = item.chapters.length
+							if (!migrationGuard.acquire()) return
+							void (async () => {
+								try {
+									await store.get(promptAttachmentDB.suspendBeforeInit)
+									await migratePromptAttachmentHistoryForDeletion(
+										designId,
+										versionIdx,
+										versionsBeforeDeletion,
+										{
+											getItem: async key =>
+												store.get(promptAttachmentDB.item(key)),
+											setItem: async (key, value) =>
+												store.set(promptAttachmentDB.set, key, value),
+											deleteItem: async key =>
+												store.set(promptAttachmentDB.delete, key),
+											finalize: () => {
+												item.deleteChapter(versionIdx)
+												saveHistory()
+											}
+										}
+									)
+								} catch {
+									console.error(
+										'Version deletion aborted: attachment history migration failed.'
+									)
+								} finally {
+									migrationGuard.release()
+								}
+							})()
+						}
 					}}
 				>
 					<TrashIcon className='h-4 w-4' />

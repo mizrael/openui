@@ -1,8 +1,13 @@
 import type { Monaco } from '@monaco-editor/react'
 import Editor, { loader } from '@monaco-editor/react'
 import { useThrottle, useVersion } from 'hooks'
-import { useAtom, useAtomValue } from 'jotai'
+import { useAtom, useAtomValue, useStore } from 'jotai'
 import anysphere from 'lib/anysphere'
+import {
+	migratePromptAttachmentHistoryForInsertion,
+	isPointVersion,
+	createMigrationGuard
+} from 'lib/screenshots'
 import { mimeTypeAndExtension } from 'lib/utils'
 import type { Position, editor } from 'monaco-editor'
 import { configureMonacoTailwindcss, tailwindcssData } from 'monaco-tailwindcss'
@@ -13,6 +18,7 @@ import { useParams } from 'react-router-dom'
 import {
 	ItemWrapper,
 	historyAtomFamily,
+	promptAttachmentDB,
 	uiStateAtom,
 	useSaveHistory,
 	type Framework
@@ -103,10 +109,12 @@ const handleEditorBeforeMount = (m: Monaco) => {
 
 export default function CodeEditor({
 	code,
-	framework
+	framework,
+	isShared = false
 }: {
 	code: string
 	framework: Framework
+	isShared?: boolean
 }) {
 	const tabWidth = 2
 	const printWidth = 200
@@ -124,6 +132,8 @@ export default function CodeEditor({
 	const throttledCode = useThrottle(code)
 
 	const saveHistory = useSaveHistory()
+	const store = useStore()
+	const migrationGuard = useRef(createMigrationGuard())
 	const [rawItem, setRawItem] = useAtom(historyAtomFamily({ id }))
 	const uiState = useAtomValue(uiStateAtom)
 	const item = useMemo(
@@ -136,12 +146,64 @@ export default function CodeEditor({
 		if (checkResumePos) {
 			const curVersion = item.version(versionIdx)
 			if (!curVersion.includes('.')) {
-				const newVersionIdx = item.editChapter(formattedCode, versionIdx)
-				setVersionIdx(newVersionIdx)
-				// TODO: the cursor advances funky after one edit :(
-				setTimeout(() => {
-					editor.current?.setPosition(checkResumePos)
-				}, 100)
+				if (isShared) {
+					// Shared routes: direct edit, no DB migration needed
+					const newVersionIdx = item.editChapter(formattedCode, versionIdx)
+					setVersionIdx(newVersionIdx)
+					setTimeout(() => {
+						editor.current?.setPosition(checkResumePos)
+					}, 100)
+				} else {
+					// Local routes: shift attachment history up before inserting.
+					// Guard prevents concurrent migrations from corrupting DB keys.
+					if (migrationGuard.current.acquire()) {
+						const insertedVersionIdx = item.chapters.findIndex(
+							(ch, i) => i > versionIdx && !ch.version.includes('.')
+						)
+						const actualInsertedIdx =
+							insertedVersionIdx === -1
+								? item.chapters.length
+								: insertedVersionIdx
+						const versionsBeforeInsertion = item.chapters.length
+						const resumePos = checkResumePos
+						void (async () => {
+							try {
+								await store.get(promptAttachmentDB.suspendBeforeInit)
+								await migratePromptAttachmentHistoryForInsertion(
+									id,
+									actualInsertedIdx,
+									versionsBeforeInsertion,
+									{
+										getItem: async key =>
+											store.get(promptAttachmentDB.item(key)),
+										setItem: async (key, value) =>
+											store.set(promptAttachmentDB.set, key, value),
+										deleteItem: async key =>
+											store.set(promptAttachmentDB.delete, key),
+										finalize: () => {
+											const newVersionIdx = item.editChapter(
+												formattedCode,
+												versionIdx
+											)
+											setVersionIdx(newVersionIdx)
+											setTimeout(() => {
+												editor.current?.setPosition(resumePos)
+											}, 100)
+										}
+									}
+								)
+							} catch {
+								console.error(
+									'Code edit: attachment history migration failed; edit will not be saved.'
+								)
+							} finally {
+								migrationGuard.current.release()
+							}
+						})()
+					}
+					// If acquire() returned false, a migration is already in flight.
+					// Skip this cursor event; user can retry by re-focusing after migration completes.
+				}
 			}
 			setCheckResumePos(undefined)
 		}
@@ -191,7 +253,7 @@ export default function CodeEditor({
 
 	useEffect(() => {
 		clearTimeout(bufferTimer.current)
-		if (bufferedCode !== '') {
+		if (bufferedCode !== '' && isPointVersion(item.version(versionIdx))) {
 			bufferTimer.current = setTimeout(() => {
 				uiContext.emit('ui-state', { editedHTML: bufferedCode })
 				item.editChapter(bufferedCode, versionIdx)

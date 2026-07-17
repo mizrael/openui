@@ -67,6 +67,50 @@ export function supportsImages(
 	return findCopilotModel(models, modelId)?.capabilities.vision
 }
 
+export const DEFAULT_IMAGE_MEDIA_TYPES = ['image/jpeg', 'image/png'] as const
+
+export interface ModelImageConstraints {
+	supportsImages: boolean
+	maxPromptImages: number
+	maxPromptImageSize: number | null
+	supportedMediaTypes: string[]
+	modelName: string
+}
+
+export function getModelImageConstraints(
+	models: Models | undefined,
+	modelId: string,
+	fallbackSupportsImages: boolean
+): ModelImageConstraints {
+	const copilotModel = models ? findCopilotModel(models, modelId) : undefined
+	if (copilotModel) {
+		const { capabilities } = copilotModel
+		const supportedMediaTypes = capabilities.supported_media_types.filter(
+			mediaType => mediaType.startsWith('image/')
+		)
+		return {
+			supportsImages: capabilities.vision,
+			maxPromptImages: capabilities.vision
+				? Math.max(1, capabilities.max_prompt_images ?? 1)
+				: 0,
+			maxPromptImageSize: capabilities.max_prompt_image_size,
+			supportedMediaTypes:
+				supportedMediaTypes.length > 0
+					? supportedMediaTypes
+					: [...DEFAULT_IMAGE_MEDIA_TYPES],
+			modelName: copilotModel.name
+		}
+	}
+
+	return {
+		supportsImages: fallbackSupportsImages,
+		maxPromptImages: fallbackSupportsImages ? 1 : 0,
+		maxPromptImageSize: null,
+		supportedMediaTypes: [...DEFAULT_IMAGE_MEDIA_TYPES],
+		modelName: modelId
+	}
+}
+
 export async function getModels(): Promise<Models> {
 	try {
 		const response = await fetch('/v1/models')

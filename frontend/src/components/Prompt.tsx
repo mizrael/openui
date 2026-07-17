@@ -1,11 +1,20 @@
 import { convert, createOrRefine, systemPrompt, type Action } from 'api/openai'
 import { formatGenerationError } from 'api/errors'
+import ScreenshotAttachments from 'components/ScreenshotAttachments'
 import { Tooltip, TooltipContent, TooltipTrigger } from 'components/ui/tooltip'
 import { useThrottle, useVersion } from 'hooks'
+import { useLocalScreenshotState } from 'hooks/useLocalScreenshotState'
+import type { ScreenshotAttachmentController } from 'hooks/useScreenshotAttachments'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import { EXAMPLES } from 'lib/constants'
 import { newChapter, parseMarkdown } from 'lib/markdown'
-import { cn, resizeImage } from 'lib/utils'
+import {
+	filesFromDataTransfer,
+	promptAttachmentKey,
+	selectPromptImages,
+	selectSentReferences
+} from 'lib/screenshots'
+import { cn } from 'lib/utils'
 import { ArrowUpIcon, ImageIcon, RefreshCwIcon } from 'lucide-react'
 import { nanoid } from 'nanoid'
 import {
@@ -27,25 +36,42 @@ import {
 	historyAtomFamily,
 	historyIdsAtom,
 	historySidebarStateAtom,
-	imageDB,
 	inspectorEnabledAtom,
 	modelAtom,
+	modelImageConstraintsAtom,
 	modelSupportsImagesAtom,
-	screenshotAtom,
+	promptAttachmentDB,
 	temperatureAtom,
 	uiStateAtom,
 	useSaveHistory
 } from 'state'
+import type { ScreenshotAttachment } from 'state'
 import CurrentUIContext from './CurrentUiContext'
 import { Button } from './ui/button'
 import { Textarea } from './ui/textarea'
 
 export default function Prompt({
 	isEditing,
-	imageUploadRef
+	imageUploadRef,
+	screenshotController,
+	persistSentAttachments,
+	isShared = false
 }: {
 	isEditing: boolean
 	imageUploadRef: React.RefObject<HTMLInputElement>
+	screenshotController: ScreenshotAttachmentController
+	// Narrow injectable dependency so tests can make persistence
+	// deterministic without touching the real local MiniDb/IndexedDB.
+	persistSentAttachments?: (
+		key: string,
+		attachments: ScreenshotAttachment[]
+	) => Promise<void>
+	// Shared/public routes reuse the same design id as the creator's local
+	// design. When true, the persisted local current-render screenshot
+	// (`imageDB`'s `screenshot-{id}-{versionIdx}` key) must never be read
+	// or automatically attached to an outbound `createOrRefine` request -
+	// see `useLocalScreenshotState` below.
+	isShared?: boolean
 }) {
 	const currentUI = useContext(CurrentUIContext)
 	const params = useParams()
@@ -63,20 +89,25 @@ export default function Prompt({
 
 	const queryRef = useRef<HTMLTextAreaElement>(null)
 	const nextExampleRef = useRef<NodeJS.Timeout>()
-	const [screenshot, setScreenshot] = useAtom(screenshotAtom)
+	const {
+		attachments,
+		notice,
+		addFiles,
+		removeAttachment,
+		removeSentAttachments
+	} = screenshotController
 	const [inspectorEnabled, setInspectorEnabled] = useAtom(inspectorEnabledAtom)
 	const [convertFramework, setConvertFramework] = useAtom(convertFrameworkAtom)
 	const [sidebarState, setSidebarState] = useAtom(historySidebarStateAtom)
 	const modelSupportsImages = useAtomValue(modelSupportsImagesAtom)
+	const modelImageConstraints = useAtomValue(modelImageConstraintsAtom)
 	const [comments, setComments] = useAtom(commentsAtom)
-	const currentRender = useAtomValue(
-		imageDB.item(`screenshot-${id}-${versionIdx}`)
-	)
-	const setImage = useSetAtom(imageDB.item(`image-${id}-${versionIdx}`))
+	const [currentRender] = useLocalScreenshotState(id, versionIdx, isShared)
 	const uiState = useAtomValue(uiStateAtom)
 	const dragging = useAtomValue(draggingAtom)
 	const { rendering, annotatedHTML } = uiState
 	const facets = useAtomValue(facetsAtom)
+	const [historyWarning, setHistoryWarning] = useState<string | undefined>()
 
 	const model = useAtomValue(modelAtom)
 	const temperature = useAtomValue(temperatureAtom)
@@ -116,27 +147,64 @@ export default function Prompt({
 		},
 		[saveHistory, setItem]
 	)
+	// The production setter for the local, display-only sent-attachment
+	// history. Tests inject `persistSentAttachments` instead so persistence
+	// is deterministic and never touches the real MiniDb/IndexedDB. Memoized
+	// so its identity stays stable across renders (it's a dependency of the
+	// `streamResponse` and annotation-submit callbacks below).
+	const setPromptAttachments = useSetAtom(promptAttachmentDB.set)
+	const saveSentAttachments = useCallback(
+		(key: string, sentAttachments: ScreenshotAttachment[]) =>
+			persistSentAttachments
+				? persistSentAttachments(key, sentAttachments)
+				: setPromptAttachments(key, sentAttachments),
+		[persistSentAttachments, setPromptAttachments]
+	)
 	const streamResponse = useCallback(
-		(query: string, existingHTML?: string, clearSession = false) => {
-			console.log('STREAMING RESPONSE:', query)
+		(
+			query: string,
+			existingHTML?: string,
+			clearSession = false,
+			referenceAttachments: readonly ScreenshotAttachment[] = []
+		) => {
 			// Reset our search params to ensure we're at a new version
 			setSearchParams(new URLSearchParams(), {
 				preventScrollReset: true,
 				replace: true
 			})
 			updateVersion(-1)
+			setHistoryWarning(undefined)
 			currentUI.emit('ui-state', {
 				...cleanUiState,
 				rendering: true,
 				prompt: query
 			})
 			currentUI.emit('iframe-reset', {})
-			let imageToUse: string | undefined = screenshot
-			if (!modelSupportsImages) {
-				imageToUse = undefined
-			} else if (currentRender) {
-				imageToUse = currentRender.url
-			}
+			// Only the reference attachments that actually fit within the
+			// current constraints' reference-first policy are sent (and thus
+			// eligible for removal on success) — this can be a strict subset
+			// of the snapshotted `referenceAttachments` if capacity/support
+			// changed since they were queued.
+			const sentReferences = modelSupportsImages
+				? selectSentReferences(referenceAttachments, modelImageConstraints)
+				: []
+			// Defense-in-depth: even though useLocalScreenshotState already
+			// substitutes an in-memory-only atom on shared routes, guard the
+			// request-assembly boundary explicitly so the auto-attached
+			// current render can never be sent from a shared route, even if
+			// that hook is ever centralized/shared across components.
+			const images = modelSupportsImages
+				? selectPromptImages(
+						referenceAttachments,
+						clearSession || isShared ? undefined : currentRender?.url,
+						modelImageConstraints
+					)
+				: []
+			// Captured before the request starts so a mid-flight version
+			// change elsewhere can't shift which version this send's local
+			// history record is filed under.
+			const targetVersionIdx =
+				action === 'create' ? 0 : wrappedItem.latestVersion + 1
 			createOrRefine(
 				{
 					query,
@@ -144,19 +212,45 @@ export default function Prompt({
 					action,
 					systemPrompt,
 					html: clearSession ? undefined : existingHTML,
-					image: clearSession ? undefined : imageToUse,
+					images: images.length > 0 ? images : undefined,
 					temperature
 				},
 				md => {
 					setLiveMarkdown(prevMD => (prevMD || '') + md)
 				}
 			)
-				.then(final => {
-					setScreenshot('')
+				.then(async final => {
+					let historyFailureMessage: string | undefined
+					if (sentReferences.length > 0) {
+						if (!isShared) {
+							try {
+								await saveSentAttachments(
+									promptAttachmentKey(id, targetVersionIdx),
+									[...sentReferences]
+								)
+							} catch {
+								// A local-history write failure must never undo or retry
+								// an already-successful generation, and must never leak
+								// raw exception details or attachment data to the UI.
+								historyFailureMessage =
+									'The design was generated, but its screenshot history could not be saved.'
+							}
+						}
+						removeSentAttachments(
+							sentReferences.map(attachment => attachment.id)
+						)
+					}
 					setLiveMarkdown(final)
-					currentUI.emit('ui-state', { rendering: false })
+					setHistoryWarning(historyFailureMessage)
+					// A history-save warning is surfaced only via the dedicated
+					// historyWarning banner above, never via uiState.error, which
+					// drives the generation error overlay and must stay clear on
+					// an otherwise-successful generation.
+					currentUI.emit('ui-state', {
+						rendering: false,
+						error: undefined
+					})
 					// TODO: make sure unsplash runs here
-					console.log('Rendering complete, saving markdown')
 					saveMarkdown(final)
 					if (queryRef.current) {
 						queryRef.current.value = ''
@@ -164,7 +258,6 @@ export default function Prompt({
 					// SetLLMHidden(true)
 				})
 				.catch((error: unknown) => {
-					setScreenshot('')
 					setLiveMarkdown('')
 					console.error(error)
 					let message = formatGenerationError(error)
@@ -185,14 +278,18 @@ export default function Prompt({
 			setSearchParams,
 			updateVersion,
 			currentUI,
-			screenshot,
 			modelSupportsImages,
 			currentRender,
+			modelImageConstraints,
 			model,
 			action,
 			temperature,
-			setScreenshot,
-			saveMarkdown
+			saveMarkdown,
+			removeSentAttachments,
+			saveSentAttachments,
+			wrappedItem,
+			id,
+			isShared
 		]
 	)
 
@@ -213,7 +310,7 @@ export default function Prompt({
 		const clear = searchParams.get('clear') === 'true'
 		const gen = searchParams.get('gen') === '1'
 		if (id !== 'new' && gen && !rendering) {
-			streamResponse(item.prompt, undefined, clear)
+			streamResponse(item.prompt, undefined, clear, [...attachments])
 		} else if (id === 'new') {
 			// Reset our examples
 			randomExample(example)
@@ -233,7 +330,8 @@ export default function Prompt({
 				markdown: it.markdown + newChapter(prompt)
 			}))
 			saveHistory()
-			streamResponse(prompt, wrappedItem.pureHTML(versionIdx))
+			// Automated regeneration never sends attachment references.
+			streamResponse(prompt, wrappedItem.pureHTML(versionIdx), false, [])
 		}
 		// eslint-disable-next-line react-hooks/exhaustive-deps
 	}, [searchParams.get('regen')])
@@ -291,35 +389,36 @@ export default function Prompt({
 			e.preventDefault()
 
 			let query = queryRef.current?.value.trim() ?? ''
-			if (screenshot === '' && query === '') {
+			const hasAttachments = attachments.length > 0
+			if (!hasAttachments && query === '') {
 				query = example
 			}
-			if (screenshot === '' && query === '') {
+			if (!hasAttachments && query === '') {
 				return
 			}
 
 			if (action === 'create') {
-				// Keep the screenshot
-				// SaveMarkdown('')
-				newComponent(query, screenshot === '')
+				// Keep the attachments queued; they travel with the new component
+				newComponent(query, !hasAttachments)
 				return
 			}
-			// SetMarkdown('')
-			// TODO: save screenshots
+			// Copy the current queue so a mid-flight addition/removal doesn't
+			// change what this specific request sends or later removes.
+			const referenceAttachments = [...attachments]
 			setItem(it => ({
 				...it,
 				markdown: it.markdown + newChapter(query),
 				prompts: [...(it.prompts ?? [it.prompt]), query]
 			}))
 			saveHistory()
-			streamResponse(query, html)
+			streamResponse(query, html, false, referenceAttachments)
 		},
 		[
 			action,
 			example,
 			html,
 			newComponent,
-			screenshot,
+			attachments,
 			setItem,
 			saveHistory,
 			streamResponse,
@@ -387,7 +486,8 @@ export default function Prompt({
 					it.markdown + newChapter(comments.at(-1) ?? 'Edit from comment')
 			}))
 			setComments([])
-			streamResponse('', annotatedHTML)
+			// Automated annotation submissions never send attachment references.
+			streamResponse('', annotatedHTML, false, [])
 		}
 	}, [annotatedHTML, comments, setComments, setItem, streamResponse])
 
@@ -441,189 +541,206 @@ export default function Prompt({
 	}, [example, bufferedExample, isEditing])
 
 	return (
-		<div
-			id='llm-input'
-			className={cn(
-				`z-0 mx-auto my-4 flex w-full max-w-full justify-center rounded-full bg-muted px-4 py-3 align-middle transition-all md:w-full lg:w-10/12`,
-				isFocused ? 'border-2 border-primary bg-white dark:bg-muted' : ''
-			)}
-		>
-			<Form
-				onSubmit={onSubmit}
+		<>
+			<ScreenshotAttachments
+				attachments={attachments}
+				notice={notice}
+				onRemove={removeAttachment}
+			/>
+			{historyWarning ? (
+				<p
+					role='status'
+					className='mx-auto w-full max-w-full px-2 text-center text-xs text-muted-foreground md:w-full lg:w-10/12'
+				>
+					{historyWarning}
+				</p>
+			) : undefined}
+			<div
+				id='llm-input'
 				className={cn(
-					'flex min-h-16 w-full items-center justify-center',
-					isEditing ? 'min-h-8' : ''
+					`z-0 mx-auto my-4 flex w-full max-w-full justify-center rounded-full bg-muted px-4 py-3 align-middle transition-all md:w-full lg:w-10/12`,
+					isFocused ? 'border-2 border-primary bg-white dark:bg-muted' : ''
 				)}
 			>
-				<input
-					ref={imageUploadRef}
-					id='file-input'
-					type='file'
-					className='hidden'
-					accept='image/*'
-					onChange={e => {
-						const file = e.target.files?.[0] ?? undefined
-						if (file === undefined) {
-							return
-						}
-						const reader = new FileReader()
-						reader.addEventListener('load', () => {
-							resizeImage(reader.result as string, 1024).then(
-								img => {
-									setScreenshot(img.url)
-									setImage(img).catch(() => {
-										console.error('Failed to set image')
-									})
-								},
-								() => console.error('Resize failed')
-							)
-						})
-						reader.readAsDataURL(file)
-					}}
-				/>
-				{!isEditing && (
-					<Button
-						className='mx-4 h-6 w-6 flex-none rounded-full border-none bg-transparent'
-						variant='outline'
-						size='icon'
-						type='button'
-						onClick={() => {
-							clearTimeout(nextExampleRef.current)
-							randomExample(example)
+				<Form
+					onSubmit={onSubmit}
+					className={cn(
+						'flex min-h-16 w-full items-center justify-center',
+						isEditing ? 'min-h-8' : ''
+					)}
+				>
+					<input
+						ref={imageUploadRef}
+						id='file-input'
+						type='file'
+						className='hidden'
+						accept='image/png,image/jpeg'
+						multiple
+						aria-label='Choose screenshots'
+						onChange={event => {
+							const files = Array.from(event.target.files ?? [])
+							void addFiles(files)
+							event.target.value = ''
 						}}
-					>
-						<RefreshCwIcon
-							strokeWidth='1'
-							className={`${animate ? 'animate-rotate-180' : ''} h-5 w-5`}
-						/>
-					</Button>
-				)}
-				<Textarea
-					name='query'
-					rows={Math.floor(textareaHeight ? textareaHeight / 33 : 1)}
-					className={
-						/* TODO: make this width calculation dynamic */
-						cn(
-							'my-auto max-h-[130px] flex-1 resize-none items-center justify-center overflow-y-hidden rounded-none align-middle text-lg placeholder:text-lg',
-							'border-none bg-muted outline-none ring-0 transition-all focus-visible:bg-white focus-visible:ring-0 focus-visible:ring-offset-0 dark:focus-visible:bg-muted'
-						)
-					}
-					style={{
-						height: textareaHeight ? `${textareaHeight}px` : undefined
-					}}
-					onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => {
-						const { scrollHeight, clientHeight, value } = e.target
-						if (scrollHeight > clientHeight) {
-							setTextareaHeight(scrollHeight)
-						} else if (scrollHeight !== clientHeight) {
-							setTextareaHeight(undefined)
-						}
-						if (value === '') {
-							randomExample(example)
-						} else {
-							clearTimeout(nextExampleRef.current)
-							if (value.length === 1) {
-								setTextareaHeight(undefined)
-							}
-						}
-					}}
-					onFocus={() => {
-						setIsFocused(true)
-					}}
-					onBlur={() => {
-						setIsFocused(false)
-					}}
-					placeholder={
-						isEditing
-							? 'Ask for changes to the current UI'
-							: screenshot
-								? 'Describe the screenshot you uploaded (Optional)'
-								: bufferedExample
-					}
-					ref={queryRef}
-					onKeyDown={(e: React.KeyboardEvent) => {
-						if (e.key === 'Enter') {
-							onSubmit(e)
-							e.preventDefault()
-						}
-					}}
-				/>
-				<div className='flex items-center'>
-					{isEditing ? (
-						<Tooltip>
-							<TooltipTrigger asChild>
-								<Button
-									onClick={() => {
-										// TODO: likely sync the state
-										setInspectorEnabled(!inspectorEnabled)
-									}}
-									size='icon'
-									variant='ghost'
-									type='button'
-									className={cn(
-										'h-8 w-8 flex-none bg-transparent',
-										inspectorEnabled
-											? 'border-1 rounded-full border-primary text-white'
-											: ''
-									)}
-								>
-									<svg
-										className='h-5 w-5'
-										width='24'
-										height='24'
-										viewBox='0 0 24 24'
-										strokeWidth={1}
-										fill='none'
-										xmlns='http://www.w3.org/2000/svg'
-									>
-										<path
-											fillRule='evenodd'
-											clipRule='evenodd'
-											d='M2.89661 3.15265C2.83907 2.99331 2.99331 2.83907 3.15265 2.89661L21.5721 9.5481C22.0611 9.72467 22.1094 10.3972 21.6507 10.6418L14.7396 14.3278C14.5645 14.4212 14.4212 14.5645 14.3278 14.7396L10.6418 21.6507C10.3972 22.1094 9.72467 22.0611 9.5481 21.5722L2.89661 3.15265ZM5.24811 5.24811L10.2712 19.1582L13.2191 13.6309C13.3125 13.4558 13.4558 13.3125 13.6309 13.2191L19.1582 10.2712L5.24811 5.24811Z'
-											fill='currentColor'
-										/>
-									</svg>
-								</Button>
-							</TooltipTrigger>
-							<TooltipContent>Select elements in the HTML</TooltipContent>
-						</Tooltip>
-					) : modelSupportsImages ? (
-						<Tooltip>
-							<TooltipTrigger asChild>
-								<Button
-									className='mr-2 h-8 w-8 flex-none rounded-full border-none bg-transparent'
-									variant='outline'
-									size='icon'
-									type='button'
-									onClick={() => imageUploadRef.current?.click()}
-								>
-									<ImageIcon strokeWidth={1} className='h-5 w-5' />
-								</Button>
-							</TooltipTrigger>
-							<TooltipContent>
-								Upload a screenshot of a web page you want to replicate
-							</TooltipContent>
-						</Tooltip>
-					) : undefined}
-					{rendering ? (
-						<div className='rendering h-8 w-8 flex-none animate-spin rounded-full bg-gradient-to-r from-purple-500 via-pink-500 to-red-500' />
-					) : (
+					/>
+					{!isEditing && (
 						<Button
-							className={cn(
-								'mr-4 h-8 w-8 flex-none rounded-full border-none bg-muted hover:bg-primary hover:text-white',
-								isFocused
-									? 'border-1 border-primary bg-primary/20 text-primary'
-									: ''
-							)}
+							className='mx-4 h-6 w-6 flex-none rounded-full border-none bg-transparent'
 							variant='outline'
 							size='icon'
-							type='submit'
+							type='button'
+							onClick={() => {
+								clearTimeout(nextExampleRef.current)
+								randomExample(example)
+							}}
 						>
-							<ArrowUpIcon strokeWidth={2} className='h-5 w-5' />
+							<RefreshCwIcon
+								strokeWidth='1'
+								className={`${animate ? 'animate-rotate-180' : ''} h-5 w-5`}
+							/>
 						</Button>
 					)}
-				</div>
-			</Form>
-		</div>
+					<Textarea
+						name='query'
+						rows={Math.floor(textareaHeight ? textareaHeight / 33 : 1)}
+						className={
+							/* TODO: make this width calculation dynamic */
+							cn(
+								'my-auto max-h-[130px] flex-1 resize-none items-center justify-center overflow-y-hidden rounded-none align-middle text-lg placeholder:text-lg',
+								'border-none bg-muted outline-none ring-0 transition-all focus-visible:bg-white focus-visible:ring-0 focus-visible:ring-offset-0 dark:focus-visible:bg-muted'
+							)
+						}
+						style={{
+							height: textareaHeight ? `${textareaHeight}px` : undefined
+						}}
+						onChange={(e: React.ChangeEvent<HTMLTextAreaElement>) => {
+							const { scrollHeight, clientHeight, value } = e.target
+							if (scrollHeight > clientHeight) {
+								setTextareaHeight(scrollHeight)
+							} else if (scrollHeight !== clientHeight) {
+								setTextareaHeight(undefined)
+							}
+							if (value === '') {
+								randomExample(example)
+							} else {
+								clearTimeout(nextExampleRef.current)
+								if (value.length === 1) {
+									setTextareaHeight(undefined)
+								}
+							}
+						}}
+						onFocus={() => {
+							setIsFocused(true)
+						}}
+						onBlur={() => {
+							setIsFocused(false)
+						}}
+						placeholder={
+							isEditing
+								? 'Ask for changes to the current UI'
+								: attachments.length > 0
+									? 'Describe the screenshot you uploaded (Optional)'
+									: bufferedExample
+						}
+						ref={queryRef}
+						onKeyDown={(e: React.KeyboardEvent) => {
+							if (e.key === 'Enter') {
+								onSubmit(e)
+								e.preventDefault()
+							}
+						}}
+						onPaste={(e: React.ClipboardEvent<HTMLTextAreaElement>) => {
+							// Attachment ingestion is scoped to this composer so that
+							// pasting anywhere else in the app cannot silently queue
+							// screenshots. Gated on model support so no-vision models
+							// never attempt to enqueue pasted images.
+							if (!modelSupportsImages || !e.clipboardData) return
+							const files = filesFromDataTransfer(e.clipboardData)
+							if (files.length > 0) {
+								void addFiles(files)
+							}
+						}}
+					/>
+					<div className='flex items-center'>
+						{modelSupportsImages ? (
+							<Tooltip>
+								<TooltipTrigger asChild>
+									<Button
+										aria-label='Attach screenshots'
+										className='mr-2 h-8 w-8 flex-none rounded-full border-none bg-transparent'
+										variant='outline'
+										size='icon'
+										type='button'
+										onClick={() => imageUploadRef.current?.click()}
+									>
+										<ImageIcon strokeWidth={1} className='h-5 w-5' />
+									</Button>
+								</TooltipTrigger>
+								<TooltipContent>
+									Upload screenshots of a web page you want to replicate
+								</TooltipContent>
+							</Tooltip>
+						) : undefined}
+						{isEditing ? (
+							<Tooltip>
+								<TooltipTrigger asChild>
+									<Button
+										onClick={() => {
+											// TODO: likely sync the state
+											setInspectorEnabled(!inspectorEnabled)
+										}}
+										size='icon'
+										variant='ghost'
+										type='button'
+										className={cn(
+											'h-8 w-8 flex-none bg-transparent',
+											inspectorEnabled
+												? 'border-1 rounded-full border-primary text-white'
+												: ''
+										)}
+									>
+										<svg
+											className='h-5 w-5'
+											width='24'
+											height='24'
+											viewBox='0 0 24 24'
+											strokeWidth={1}
+											fill='none'
+											xmlns='http://www.w3.org/2000/svg'
+										>
+											<path
+												fillRule='evenodd'
+												clipRule='evenodd'
+												d='M2.89661 3.15265C2.83907 2.99331 2.99331 2.83907 3.15265 2.89661L21.5721 9.5481C22.0611 9.72467 22.1094 10.3972 21.6507 10.6418L14.7396 14.3278C14.5645 14.4212 14.4212 14.5645 14.3278 14.7396L10.6418 21.6507C10.3972 22.1094 9.72467 22.0611 9.5481 21.5722L2.89661 3.15265ZM5.24811 5.24811L10.2712 19.1582L13.2191 13.6309C13.3125 13.4558 13.4558 13.3125 13.6309 13.2191L19.1582 10.2712L5.24811 5.24811Z'
+												fill='currentColor'
+											/>
+										</svg>
+									</Button>
+								</TooltipTrigger>
+								<TooltipContent>Select elements in the HTML</TooltipContent>
+							</Tooltip>
+						) : undefined}
+						{rendering ? (
+							<div className='rendering h-8 w-8 flex-none animate-spin rounded-full bg-gradient-to-r from-purple-500 via-pink-500 to-red-500' />
+						) : (
+							<Button
+								aria-label='Send prompt'
+								className={cn(
+									'mr-4 h-8 w-8 flex-none rounded-full border-none bg-muted hover:bg-primary hover:text-white',
+									isFocused
+										? 'border-1 border-primary bg-primary/20 text-primary'
+										: ''
+								)}
+								variant='outline'
+								size='icon'
+								type='submit'
+							>
+								<ArrowUpIcon strokeWidth={2} className='h-5 w-5' />
+							</Button>
+						)}
+					</div>
+				</Form>
+			</div>
+		</>
 	)
 }

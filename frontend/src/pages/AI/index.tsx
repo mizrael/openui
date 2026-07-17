@@ -76,7 +76,7 @@ export default function LayoutWithSidebar({
 							'absolute right-0 md:relative'
 						)}
 					>
-						<Versions />
+						<Versions isShared={isShared} />
 					</div>
 				</div>
 			</main>

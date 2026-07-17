@@ -1,5 +1,10 @@
 import { useQuery, useQueryClient } from '@tanstack/react-query'
-import { findCopilotModel, getModels, supportsImages } from 'api/models'
+import {
+	findCopilotModel,
+	getModelImageConstraints,
+	getModels,
+	supportsImages
+} from 'api/models'
 import { Button } from 'components/ui/button'
 import {
 	Dialog,
@@ -28,7 +33,7 @@ import {
 import { Slider } from 'components/ui/slider'
 import { Switch } from 'components/ui/switch'
 import i18n from 'i18next'
-import { useAtom } from 'jotai'
+import { useAtom, useSetAtom } from 'jotai'
 import { knownImageModels } from 'lib/constants'
 import { cn } from 'lib/utils'
 import { ImageIcon } from 'lucide-react'
@@ -38,6 +43,7 @@ import { useSearchParams } from 'react-router-dom'
 import {
 	darkModeAtom,
 	modelAtom,
+	modelImageConstraintsAtom,
 	modelSupportsImagesAtom,
 	modelSupportsImagesOverridesAtom,
 	systemPromptAtom,
@@ -91,6 +97,7 @@ export default function Settings({ trigger }: { trigger: JSX.Element }) {
 	)
 	const [modelSupportsImagesOverrides, setModelSupportsImagesOverrides] =
 		useAtom(modelSupportsImagesOverridesAtom)
+	const setModelImageConstraints = useSetAtom(modelImageConstraintsAtom)
 
 	useEffect(() => {
 		if (error) {
@@ -124,27 +131,28 @@ export default function Settings({ trigger }: { trigger: JSX.Element }) {
 
 		const copilotVision = data ? supportsImages(data, model) : undefined
 		const override = modelSupportsImagesOverrides[model]
-		if (copilotVision !== undefined) {
-			setModelSupportsImages(copilotVision)
-		} else if (override === undefined) {
-			setModelSupportsImages(
-				knownImageModels.some(regex => {
-					const cleanName = model.includes('/')
-						? model.split('/').slice(1).join('/')
-						: model
-					return regex.test(cleanName)
-				})
-			)
-		} else {
-			setModelSupportsImages(override)
-		}
+		const fallbackSupportsImages =
+			override ??
+			knownImageModels.some(regex => {
+				const cleanName = model.includes('/')
+					? model.split('/').slice(1).join('/')
+					: model
+				return regex.test(cleanName)
+			})
+		const supportsSelectedModel = copilotVision ?? fallbackSupportsImages
+
+		setModelSupportsImages(supportsSelectedModel)
+		setModelImageConstraints(
+			getModelImageConstraints(data, model, supportsSelectedModel)
+		)
 	}, [
 		data,
 		setModel,
 		model,
 		searchParams,
 		setModelSupportsImages,
-		modelSupportsImagesOverrides
+		modelSupportsImagesOverrides,
+		setModelImageConstraints
 	])
 
 	return (

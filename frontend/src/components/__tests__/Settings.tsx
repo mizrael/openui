@@ -6,6 +6,7 @@ import server from 'mocks/server'
 import renderWithProviders from 'testUtils'
 import {
 	modelAtom,
+	modelImageConstraintsAtom,
 	modelSupportsImagesAtom,
 	modelSupportsImagesOverridesAtom
 } from 'state'
@@ -131,6 +132,26 @@ describe('<Settings /> Copilot', () => {
 		await user.click(screen.getByRole('button', { name: 'Open settings' }))
 
 		expect(await screen.findByText(message)).toBeInTheDocument()
+	})
+
+	it('keeps modelImageConstraintsAtom coherent with modelSupportsImagesAtom when catalog fails', async () => {
+		server.use(
+			http.get('/v1/models', () =>
+				HttpResponse.json({ error: 'offline' }, { status: 503 })
+			)
+		)
+		const store = getDefaultStore()
+		// gpt-3.5-turbo matches /^gpt-/ → supportsImages will be computed as true
+		renderWithProviders(
+			<Settings trigger={<button type='button'>Open settings</button>} />
+		)
+
+		await waitFor(() => {
+			const supports = store.get(modelSupportsImagesAtom)
+			const constraints = store.get(modelImageConstraintsAtom)
+			expect(constraints.supportsImages).toBe(supports)
+			expect(constraints.maxPromptImages).toBe(supports ? 1 : 0)
+		})
 	})
 })
 

@@ -1,6 +1,7 @@
 import { Button } from 'components/ui/button'
 import { Tooltip, TooltipContent, TooltipTrigger } from 'components/ui/tooltip'
 import { useVersion } from 'hooks'
+import { useLocalScreenshotState } from 'hooks/useLocalScreenshotState'
 import { useAtom, useAtomValue, useSetAtom } from 'jotai'
 import type React from 'react'
 import {
@@ -19,7 +20,6 @@ import {
 	facetsAtom,
 	historyAtomFamily,
 	historySidebarStateAtom,
-	imageDB,
 	inspectorEnabledAtom,
 	modelSupportsImagesAtom,
 	uiStateAtom,
@@ -76,6 +76,7 @@ function formatHTML(html: string) {
 interface HTMLAnnotatorProps {
 	id: string
 	error?: string
+	isShared?: boolean
 }
 
 export interface IFrameEvent {
@@ -89,7 +90,11 @@ export interface IFrameEvent {
 	preview: boolean
 }
 
-export default function HTMLAnnotator({ error, id }: HTMLAnnotatorProps) {
+export default function HTMLAnnotator({
+	error,
+	id,
+	isShared = false
+}: HTMLAnnotatorProps) {
 	const currentUI = useContext(CurrentUIContext)
 
 	// Only point to our local annotator in development / running locally otherwise use github pages
@@ -117,9 +122,7 @@ export default function HTMLAnnotator({ error, id }: HTMLAnnotatorProps) {
 	const uiState = useAtomValue(uiStateAtom)
 	const [uiTheme, setUiTheme] = useAtom(uiThemeAtom)
 	const modelSupportsImages = useAtomValue(modelSupportsImagesAtom)
-	const [image, setImage] = useAtom(
-		imageDB.item(`screenshot-${id}-${versionIdx}`)
-	)
+	const [image, setImage] = useLocalScreenshotState(id, versionIdx, isShared)
 	const isRendering = uiState.rendering // && `${html}`.length < 10
 
 	// Local state
@@ -381,7 +384,11 @@ export default function HTMLAnnotator({ error, id }: HTMLAnnotatorProps) {
 						isCodeVisible ? 'sm:w-full md:w-full lg:w-1/2' : 'hidden w-0'
 					}`}
 				>
-					<CodeViewer id={id} code={uiState.editedHTML || uiState.pureHTML} />
+					<CodeViewer
+						id={id}
+						code={uiState.editedHTML || uiState.pureHTML}
+						isShared={isShared}
+					/>
 				</div>
 			</div>
 			<div className='w-full p-1'>

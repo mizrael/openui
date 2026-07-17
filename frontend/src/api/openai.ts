@@ -19,13 +19,13 @@ const openai = new MyOpenAI({
 })
 
 export type Action = 'create' | 'refine'
-interface CreateOptions {
+export interface CreateOptions {
 	model: string
 	systemPrompt: string
 	query: string
 	temperature: number
 	html?: string
-	image?: string
+	images?: readonly string[]
 	action: Action
 }
 
@@ -78,12 +78,29 @@ Prefer using these colors when appropriate, for example:
 
 const GPT4_MAX_TOKENS = 4096
 
-export async function createOrRefine(
-	options: CreateOptions,
-	callback: (response: string) => void
-) {
+function imageURLForModel(image: string, model: string): string {
+	if (!model.startsWith('ollama/')) return image
+	return image.split(',').pop() ?? ''
+}
+
+function imageParts(
+	images: readonly string[],
+	model: string
+): OpenAI.Chat.Completions.ChatCompletionContentPartImage[] {
+	return images.map(image => ({
+		type: 'image_url',
+		image_url: { url: imageURLForModel(image, model) }
+	}))
+}
+
+export function buildGenerationRequest(options: CreateOptions): {
+	model: string
+	messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[]
+} {
 	let { model, systemPrompt: sp } = options
-	const { temperature, query, html, image, action } = options
+	const originalModel = model
+	const { query, html, images = [], action } = options
+
 	// Add instructions for frontmatter unless we're iterating on existing html
 	// Some models don't support this being in a separate system message so we append
 	if (!html) {
@@ -95,28 +112,19 @@ emoji: 🎉
 
 <button class="bg-blue-500 text-white p-2 rounded-lg">Click me</button>\n\n`
 	}
-	const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
-		{
-			role: 'system',
-			content: sp
-		}
-	]
 
-	let imageUrl = image ?? ''
-	// OpenAI wants a data url, ollama just wants base64 bytes
-	// TODO: this can be removed once Ollama OpenAI compat is fixed
-	if (image && model.startsWith('ollama/')) {
-		const parts = image.toString().split(',')
-		imageUrl = parts.pop() ?? ''
-	}
+	const messages: OpenAI.Chat.Completions.ChatCompletionMessageParam[] = [
+		{ role: 'system', content: sp }
+	]
 
 	if (action === 'create') {
 		// Call the vision models only for creating action
-		if (image) {
+		if (images.length > 0) {
 			// TODO: configurable
 			if (model.startsWith('gpt')) {
 				model = 'gpt-4o-mini'
 			}
+			const plural = images.length > 1
 			const textImageRequirements = query
 				? `The following are some special requirements: \n ${query}`
 				: ''
@@ -125,24 +133,16 @@ emoji: 🎉
 				content: [
 					{
 						type: 'text',
-						text: `This is a screenshot of a web component I want to replicate.  Please generate HTML for it.\n ${textImageRequirements}`
+						text: `${plural ? 'These are screenshots' : 'This is a screenshot'} of a web component I want to replicate.  Please generate HTML for it.\n ${textImageRequirements}`
 					},
-					{
-						type: 'image_url',
-						image_url: {
-							url: imageUrl
-						}
-					}
+					...imageParts(images, originalModel)
 				]
 			})
 		} else {
-			messages.push({
-				role: 'user',
-				content: query
-			})
+			messages.push({ role: 'user', content: query })
 		}
 	} else {
-		// Annotation comments should like <!--FIX (1): make the image larger-->
+		// Annotation comments should look like <!--FIX (1): make the image larger-->
 		const hasAnnotationComments = /<!--FIX (\(\d+\)): (.+)-->/g.test(
 			html as string
 		)
@@ -151,9 +151,10 @@ emoji: 🎉
 			userPrompt = 'Lets make this look more professional'
 		}
 
-		const instructions = `Given the following HTML${image ? ' and image' : ''}:\n\n${html}\n\n${userPrompt}`
-		console.log('Sending instructions:', instructions)
-		if (image) {
+		const plural = images.length > 1
+		const instructions = `Given the following HTML${images.length > 0 ? (plural ? ' and images' : ' and image') : ''}:\n\n${html}\n\n${userPrompt}`
+
+		if (images.length > 0) {
 			// TODO: configurable
 			if (model.startsWith('gpt')) {
 				model = 'gpt-4o-mini'
@@ -161,30 +162,28 @@ emoji: 🎉
 			messages.push({
 				role: 'user',
 				content: [
-					{
-						type: 'text',
-						text: instructions
-					},
-					{
-						type: 'image_url',
-						image_url: {
-							url: imageUrl
-						}
-					}
+					{ type: 'text', text: instructions },
+					...imageParts(images, originalModel)
 				]
 			})
 		} else {
-			messages.push({
-				role: 'user',
-				content: instructions
-			})
+			messages.push({ role: 'user', content: instructions })
 		}
 	}
 
+	return { model, messages }
+}
+
+export async function createOrRefine(
+	options: CreateOptions,
+	callback: (response: string) => void
+) {
+	const { model, messages } = buildGenerationRequest(options)
+
 	const response = await openai.chat.completions.create({
-		model, // Can change to "gpt-4" if you fancy
+		model,
 		messages,
-		temperature,
+		temperature: options.temperature,
 		stream: true,
 		max_tokens: GPT4_MAX_TOKENS
 	})
