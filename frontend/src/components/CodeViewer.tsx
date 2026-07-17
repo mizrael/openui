@@ -66,13 +66,18 @@ ${render
 interface ViewerProps {
 	id: string
 	code: string
+	isShared?: boolean
 }
 
 function stripCodeblocks(code: string) {
 	return code.replaceAll(/```(.*)\n?/g, '')
 }
 
-export default function CodeViewer({ id, code }: ViewerProps) {
+export default function CodeViewer({
+	id,
+	code,
+	isShared = false
+}: ViewerProps) {
 	const item = useAtomValue(historyAtomFamily({ id }))
 	const uiTheme = useAtomValue(uiThemeAtom)
 	const theme = themes.find(t => t.name === uiTheme)
@@ -199,7 +204,11 @@ export default function CodeViewer({ id, code }: ViewerProps) {
 						<Suspense fallback={<Scaffold isLoading />}>
 							{/* TODO: jsx editing */}
 							{code ? (
-								<CodeEditor code={currentCode} framework={framework} />
+								<CodeEditor
+									code={currentCode}
+									framework={framework}
+									isShared={isShared}
+								/>
 							) : undefined}
 						</Suspense>
 					</div>

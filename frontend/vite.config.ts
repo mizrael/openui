@@ -91,7 +91,18 @@ export default defineConfig(({ mode }) => ({
 		}),
 		react({
 			babel: {
-				presets: ['jotai/babel/preset']
+				// jotai/babel/preset bundles two plugins: a debug-label plugin
+				// (labels atoms with just their variable name - harmless) and a
+				// react-refresh plugin that embeds each atom's absolute source
+				// file path into a cache key, purely to preserve atom identity
+				// across dev-mode Fast Refresh. That path-embedding plugin is
+				// never needed in production (no HMR there) and must not leak
+				// local filesystem paths into shipped bundles, so it's only
+				// included outside of production builds.
+				plugins: [
+					'jotai/babel/plugin-debug-label',
+					...(mode === 'production' ? [] : ['jotai/babel/plugin-react-refresh'])
+				]
 			}
 		}),
 		...(mode === 'test' ? [] : plugins)

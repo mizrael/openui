@@ -6,13 +6,16 @@ import {
 	DropdownMenuItem,
 	DropdownMenuTrigger
 } from 'components/ui/dropdown-menu'
-import { useAtomValue, useSetAtom } from 'jotai'
+import { useAtomValue, useSetAtom, useStore } from 'jotai'
+import { deleteDesignWithAttachmentHistory } from 'lib/screenshots'
 import { cn } from 'lib/utils'
+import { useState } from 'react'
 import { Link, useNavigate } from 'react-router-dom'
 import {
 	historyAtomFamily,
 	historyIdsAtom,
-	historySidebarStateAtom
+	historySidebarStateAtom,
+	promptAttachmentDB
 } from 'state'
 
 export default function HistoryItem({
@@ -30,6 +33,9 @@ export default function HistoryItem({
 	const navigate = useNavigate()
 	const setHistoryIds = useSetAtom(historyIdsAtom)
 	const setSidebarState = useSetAtom(historySidebarStateAtom)
+	const deletePromptAttachment = useSetAtom(promptAttachmentDB.delete)
+	const store = useStore()
+	const [deleteError, setDeleteError] = useState<string | undefined>()
 	// Border-[1px] border-b-zinc-500
 	return (
 		<>
@@ -78,11 +84,45 @@ export default function HistoryItem({
 							<DropdownMenuItem>Copy</DropdownMenuItem>
 							<DropdownMenuItem
 								onClick={() => {
-									setHistoryIds(prev => prev.filter(prevId => prevId !== id))
-									historyAtomFamily.remove({ id })
-									localStorage.removeItem(`${id}.html`)
-									localStorage.removeItem(`${id}.md`)
-									navigate('/ai/new')
+									setDeleteError(undefined)
+									void (async () => {
+										try {
+											// Ensure the local attachment-history cache is fully
+											// hydrated from IndexedDB before reading its keys, so a
+											// design's history is never skipped just because this is
+											// the first read of promptAttachmentDB in this session.
+											await store.get(promptAttachmentDB.suspendBeforeInit)
+											const promptAttachmentKeys = store.get(
+												promptAttachmentDB.keys
+											)
+											await deleteDesignWithAttachmentHistory(
+												promptAttachmentKeys,
+												id,
+												deletePromptAttachment,
+												() => {
+													setHistoryIds(prev =>
+														prev.filter(prevId => prevId !== id)
+													)
+													historyAtomFamily.remove({ id })
+													localStorage.removeItem(`${id}.html`)
+													localStorage.removeItem(`${id}.md`)
+													navigate('/ai/new')
+												}
+											)
+										} catch {
+											// Keep the design recoverable: never remove it from
+											// history/localStorage or navigate away when local
+											// attachment-history deletion fails. Log/display only
+											// fixed, generic text-no raw exception or attachment
+											// data.
+											console.error(
+												'Failed to delete local screenshot history.'
+											)
+											setDeleteError(
+												'Could not delete this design right now. Please try again.'
+											)
+										}
+									})()
 								}}
 							>
 								Delete
@@ -105,6 +145,11 @@ export default function HistoryItem({
 				>
 					{item.emoji ?? '🤔'}
 				</Button>
+				{deleteError ? (
+					<p role='alert' className='mt-1 text-xs text-red-500'>
+						{deleteError}
+					</p>
+				) : null}
 			</div>
 		</>
 	)

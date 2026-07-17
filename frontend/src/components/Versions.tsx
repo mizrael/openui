@@ -1,12 +1,13 @@
 import { Cross1Icon } from '@radix-ui/react-icons'
 import { useAtom, useSetAtom } from 'jotai'
-import { useMemo } from 'react'
+import { createMigrationGuard } from 'lib/screenshots'
+import { useMemo, useRef } from 'react'
 import { useParams } from 'react-router-dom'
 import { ItemWrapper, historyAtomFamily, historySidebarStateAtom } from 'state'
 import VersionPreview from './VersionPreview'
 import { Button } from './ui/button'
 
-export default function Versions() {
+export default function Versions({ isShared = false }: { isShared?: boolean }) {
 	const params = useParams()
 	const id = params.id ?? 'new'
 	const setHistoryState = useSetAtom(historySidebarStateAtom)
@@ -16,6 +17,7 @@ export default function Versions() {
 		[rawItem, setRawItem]
 	)
 	item.id = id
+	const deletionGuard = useRef(createMigrationGuard())
 	return (
 		<div className='flex h-[calc(100vh-4em)] flex-none flex-col border-l'>
 			<div className='flex items-center justify-between border-b p-4'>
@@ -38,6 +40,8 @@ export default function Versions() {
 						key={`version-${id}-${i}`}
 						versionIdx={i}
 						item={item}
+						isShared={isShared}
+						deletionGuard={deletionGuard.current}
 					/>
 				))}
 			</div>
